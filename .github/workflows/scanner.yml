@@ -1,0 +1,427 @@
+# Corporate Action Scanner — BSE + NSE (dividend, buyback, bonus issues)
+# Add this entire file to your public GitHub repository as:
+# .github/workflows/scanner.yml
+# Set repository Actions secret TELEGRAM_BOT_TOKEN (from your new BotFather bot).
+# Send /start to your bot, then manually run the "pair" mode.
+# Add the private numeric ID received as TELEGRAM_CHAT_ID in Actions secrets.
+# Run "test" mode, then "scan". Schedules run every 15 minutes.
+# No secrets or Telegram IDs are written to the repository.
+name: Corporate Action Scanner
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'First-time pair, connection test, or scan PDFs'
+        type: choice
+        options:
+          - pair
+          - test
+          - scan
+        default: scan
+      date:
+        description: 'Optional scan date in YYYY-MM-DD (IST); blank = today'
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: write
+concurrency:
+  group: corporate-action-scanner
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PDF and OCR tools
+        run: |
+          python -m pip install 'PyMuPDF>=1.24,<2'
+          if ! command -v tesseract >/dev/null || ! tesseract --list-langs 2>/dev/null | grep -qx eng; then
+            sudo apt-get update
+            sudo apt-get install -y tesseract-ocr tesseract-ocr-eng
+          fi
+      - name: Scan filings or set up bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SCAN_MODE: ${{ inputs.mode || 'scan' }}
+          SCAN_DATE: ${{ inputs.date || '' }}
+        run: |
+          python - <<'PYTHON_SCANNER'
+          """Exchange PDF scanner; no AI service or credentials except Telegram."""
+          import datetime as dt
+          import hashlib
+          import http.cookiejar
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          
+          import pymupdf
+          
+          STATE = Path(".scanner-state.json")
+          IST = ZoneInfo("Asia/Kolkata")
+          TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+          MODE = os.environ.get("SCAN_MODE", "scan") or "scan"
+          AMEND = re.compile(r"\b(?:buy[\s\-‐‑–—]*back(?:s)?|repurchase(?:s|d|ing)?\s+(?:of\s+)?(?:its\s+|equity\s+|own\s+)?(?:shares|securities|stock)|dividend(?:s)?|bonus(?:es)?)\b", re.I)
+          INTIMATION = re.compile(r"\b(?:consider(?:ation|ing)?|propos(?:al|e|ed|ing)|recommend(?:ation|ed|ing)?|intimat(?:ion|ed)|agenda|will be held|to be held)\b", re.I)
+          APPROVAL = re.compile(r"\b(?:approv(?:al|ed|es)|declar(?:ation|ed|es)|recommend(?:ed|s)|authoriz(?:ed|ation)|authoris(?:ed|ation)|resolved|sanctioned)\b", re.I)
+          DETAIL = re.compile(r"\b(?:record date|tender(?:ing)?|offer period|payout|payment date|ex.date|buyback price|offer price|entitlement|bonus ratio|allot(?:ment|ted)|dispatch|completion|extinguish(?:ment|ed))\b", re.I)
+          HISTORY = re.compile(r"\b(?:previous(?:ly)?|prior year|earlier year|unclaimed|unpaid|dividend distribution policy|dividend income|dividend received|dividend yield|tax on dividends|dividend tax|historical)\b", re.I)
+          BONUS_NONSHARE = re.compile(r"\b(?:employee|employees|staff|performance|annual|incentive|salary|wages|remuneration|payroll|statutory|payment of bonus)\b", re.I)
+          BONUS_SHARE = re.compile(r"\b(?:bonus[-\s]+(?:equity[-\s]+)?shares?|bonus[-\s]+issu(?:e|ance)|issue of bonus|bonus[-\s]+allotment|bonus[-\s]+ratio|bonus[-\s]+equity|bonus[-\s]+securities|capitalis(?:e|ed|ation)|capitaliz(?:e|ed|ation))\b",re.I)
+          NEGATIVE = re.compile(r"\b(?:no (?:interim |final )?dividend|not (?:recommend(?:ed|ing)?|declar(?:ed|ing)?|propos(?:ed|ing)?)|did not (?:declare|recommend)|not applicable|nil dividend|dividend.{0,20}nil|no bonus (?:shares|issue)|bonus issue.{0,25}not approved)\b", re.I)
+          
+          def clean(s):
+              return re.sub(r"\s+", " ", str(s or "").replace("\u00ad", "").replace("\u200b", "")).strip()
+          
+          def req(url, params=None, opener=None, timeout=35, accept="*/*", referer=None):
+              if params:
+                  url += "?" + urllib.parse.urlencode(params)
+              headers = {"User-Agent": "Mozilla/5.0 (compatible; CorporateFilingsReader/1.0)", "Accept": accept}
+              if referer:
+                  headers["Referer"] = referer
+              request = urllib.request.Request(url, headers=headers)
+              with opener.open(request, timeout=timeout) if opener else urllib.request.urlopen(request, timeout=timeout) as r:
+                  if r.headers.get("Content-Length") and int(r.headers["Content-Length"]) > 120 * 1024 * 1024:
+                      raise ValueError("Attachment larger than 120 MB")
+                  result = r.read(120 * 1024 * 1024 + 1)
+                  if len(result) > 120 * 1024 * 1024:
+                      raise ValueError("Attachment exceeds size limit")
+                  return result
+          
+          def json_req(url, params=None, opener=None, referer=None):
+              return json.loads(req(url, params, opener, accept="application/json", referer=referer))
+          
+          def bse(day):
+              url = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+              rows = []
+              unique = set()
+              page = 1
+              total = None
+              while page <= 200:
+                  data = json_req(url, {"pageno": page, "strCat":"-1", "subcategory":"-1", "strPrevDate":day.strftime("%Y%m%d"), "strToDate":day.strftime("%Y%m%d"), "strScrip":"", "strSearch":"P", "strType":"C"}, referer="https://www.bseindia.com/")
+                  if not isinstance(data, dict) or not isinstance(data.get("Table"), list):
+                      raise ValueError("Unexpected BSE response")
+                  batch = data["Table"]
+                  if page == 1:
+                      count = data.get("Table1")
+                      if isinstance(count, list) and count:
+                          total = int(count[0]["ROWCNT"])
+                      elif not batch:
+                          raise ValueError("BSE empty response not independently confirmed")
+                  if not batch:
+                      if total is not None and len(unique) < total:
+                          raise ValueError("BSE pagination incomplete: %s/%s" % (len(unique), total))
+                      break
+                  old = len(unique)
+                  for row in batch:
+                      ident = str(row.get("NEWSID") or row.get("ATTACHMENTNAME") or row.get("RN"))
+                      if ident in unique:
+                          continue
+                      unique.add(ident)
+                      attachment = clean(row.get("ATTACHMENTNAME"))
+                      pdf = ("https://www.bseindia.com/xml-data/corpfiling/AttachLive/" + urllib.parse.quote(attachment)) if attachment else ""
+                      rows.append(dict(source="BSE", key="BSE:"+ident, name=clean(row.get("SLONGNAME") or row.get("SCRIP_CD")), symbol=str(row.get("SCRIP_CD") or ""), title=clean(row.get("NEWSSUB")), headline=clean(row.get("HEADLINE")), timestamp=clean(row.get("NEWS_DT")), url=pdf, day=day.isoformat()))
+                  if total is not None and len(unique) >= total:
+                      break
+                  if len(unique) == old:
+                      raise ValueError("BSE pagination did not advance")
+                  page += 1
+                  time.sleep(.25)
+              else:
+                  raise ValueError("BSE page limit exceeded; listing incomplete")
+              return rows
+          
+          def nse(day):
+              jar = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              req("https://www.nseindia.com/", opener=jar, timeout=25)
+              day_s = day.strftime("%d-%m-%Y")
+              data = json_req("https://www.nseindia.com/api/corporate-announcements", {"index":"equities","from_date":day_s,"to_date":day_s}, jar, "https://www.nseindia.com/companies-listing/corporate-filings-announcements")
+              if not isinstance(data, list):
+                  raise ValueError("Unexpected NSE response")
+              rows = []
+              for row in data:
+                  url = clean(row.get("attchmntFile"))
+                  if url.startswith("/"):
+                      url = urllib.parse.urljoin("https://www.nseindia.com/", url)
+                  key = str(row.get("seqId") or "") + "|" + url + "|" + str(row.get("symbol")) + "|" + str(row.get("an_dt"))
+                  rows.append(dict(source="NSE", key="NSE:"+hashlib.sha256(key.encode()).hexdigest()[:32], name=clean(row.get("sm_name") or row.get("symbol")), symbol=clean(row.get("symbol")), title=clean(row.get("desc")), headline=clean(row.get("attchmntText")), timestamp=clean(row.get("an_dt") or row.get("sort_date")), url=url, day=day.isoformat()))
+              return rows
+          
+          def safe_error(exc):
+              if isinstance(exc, urllib.error.HTTPError):
+                  return "HTTP " + str(exc.code)
+              if isinstance(exc, urllib.error.URLError):
+                  return "Connection error"
+              return type(exc).__name__ + ": " + clean(str(exc))[:150]
+          
+          def download(row):
+              url = row["url"]
+              if not url:
+                  return row, None, "No attachment link"
+              # Refuse unexpected third-party hosts; only exchange-owned attachment links.
+              host = (urllib.parse.urlparse(url).hostname or "").lower()
+              if not any(host == d or host.endswith("." + d) for d in ("bseindia.com", "nseindia.com")) or not url.startswith("https://"):
+                  return row, None, "Unsupported attachment URL"
+              try:
+                  if not urllib.parse.urlparse(url).path.lower().endswith(".pdf"):
+                      return row, None, "Non-PDF attachment"
+                  raw = req(url, referer="https://www.bseindia.com/" if row["source"] == "BSE" else "https://www.nseindia.com/")
+                  if not raw.lstrip().startswith(b"%PDF-"):
+                      raise ValueError("Response is not a PDF")
+                  return row, raw, None
+              except Exception as e:
+                  return row, None, safe_error(e)
+          
+          def extract(raw):
+              pages, problems = [], []
+              with pymupdf.open(stream=raw, filetype="pdf") as doc:
+                  if doc.needs_pass:
+                      raise ValueError("Encrypted PDF")
+                  for i, page in enumerate(doc, 1):
+                      try:
+                          txt = page.get_text(sort=True)
+                          # OCR image-only and mixed pages with a substantial embedded image.
+                          big_img = any((b[2]-b[0])*(b[3]-b[1]) > .25*page.rect.get_area() for b in (im["bbox"] for im in page.get_image_info()))
+                          if len(clean(txt)) < 80 or big_img:
+                              tp = page.get_textpage_ocr(language="eng", dpi=200, full=len(clean(txt))<80)
+                              txt = page.get_text(textpage=tp, sort=True)
+                          if not clean(txt) and (big_img or page.get_images()):
+                              problems.append(f"Page {i}: image content yielded no text")
+                          pages.append((i, txt))
+                      except Exception as e:
+                          problems.append(f"Page {i}: {safe_error(e)}")
+              return pages, problems
+          
+          def candidates(pages):
+              matches = []
+              for page, text in pages:
+                  txt = clean(text)
+                  for m in AMEND.finditer(txt):
+                      context = txt[max(0,m.start()-180):min(len(txt),m.end()+220)].strip()
+                      # Widened context improves recall, but classifications are only heuristic.
+                      action = "Bonus issue" if m.group().lower().startswith("bonus") else ("Buyback" if re.search(r"buy|repurchase",m.group(),re.I) else "Dividend")
+                      if action == "Bonus issue" and BONUS_NONSHARE.search(context) and not BONUS_SHARE.search(context):
+                          kind, score = "Employee / non-share bonus — routine reference", 0
+                      elif NEGATIVE.search(context):
+                          kind, score = "Negative / qualified mention — review", 3
+                      elif APPROVAL.search(context):
+                          kind, score = "Possible approval / declaration", 5
+                      elif INTIMATION.search(context):
+                          kind, score = "Possible fresh intimation / proposal", 6
+                      elif DETAIL.search(context):
+                          kind, score = "Possible record date / offer / implementation", 5
+                      elif HISTORY.search(context):
+                          kind, score = "Historical / routine reference — review", 0
+                      else:
+                          kind, score = "Unclassified corporate-action mention — review", 2
+                      matches.append((score, action, kind, page, context))
+              # Preserve at least one example of each action even when both occur in a filing.
+              best = []
+              for action in ("Buyback","Dividend","Bonus issue"):
+                  group = sorted((m for m in matches if m[1]==action), key=lambda m:m[0], reverse=True)
+                  if group:
+                      best.append(group[0])
+              return best
+          
+          def telegram(method, data):
+              if not TOKEN:
+                  raise RuntimeError("TELEGRAM_BOT_TOKEN missing")
+              url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+              try:
+                  request = urllib.request.Request(url, data=json.dumps(data).encode(), headers={"Content-Type":"application/json"})
+                  with urllib.request.urlopen(request, timeout=30) as r:
+                      result = json.load(r)
+                  if not result.get("ok"):
+                      raise RuntimeError("Telegram returned an error")
+                  return result["result"]
+              except Exception:
+                  # Never expose token-containing URL in logs.
+                  raise RuntimeError("Telegram request failed. Check bot token, chat ID, or quota.") from None
+          
+          def send(text, chat=None):
+              telegram("sendMessage", {"chat_id":chat if chat is not None else CHAT, "text":text[:3900], "link_preview_options":{"is_disabled":True}})
+              time.sleep(1.1)
+          
+          def state_load():
+              if not STATE.exists():
+                  return {"schema":2, "seen":{}, "warn":{}, "rollover":{}}
+              state = json.loads(STATE.read_text())
+              if state.get("schema") != 2:
+                  # Recheck recent listings after bonus detection was introduced.
+                  print("Scanner upgraded: recent filings will be rescanned once.",flush=True)
+                  return {"schema":2, "seen":{}, "warn":{}, "rollover":{}}
+              return state
+          
+          def save(state):
+              tmp = STATE.with_suffix(".tmp")
+              tmp.write_text(json.dumps(state, separators=(",",":"), sort_keys=True))
+              tmp.replace(STATE)
+          
+          def label(row, matches, problems):
+              parts = [f'{row["source"]} | {row["name"]} ({row["symbol"]})', row["timestamp"], row["title"][:180]]
+              for score, action, kind, page, context in matches:
+                  parts.extend([f"{action}: {kind} ({'listing' if page == 0 else 'page '+str(page)})", "Evidence: "+context])
+              if problems:
+                  parts.append("PARTIAL SCAN: "+ "; ".join(problems)[:240])
+              parts.append(row["url"] or "No PDF link")
+              return "\n".join(p for p in parts if p)
+          
+          def run():
+              if MODE == "pair":
+                  updates = telegram("getUpdates", {"timeout":0,"allowed_updates":["message"]})
+                  ids = {u["message"]["chat"]["id"] for u in updates if u.get("message",{}).get("chat",{}).get("type") == "private" and clean(u["message"].get("text")).startswith("/start")}
+                  if not ids:
+                      raise RuntimeError("Open your bot on Telegram, send /start and run Pair again")
+                  for cid in ids:
+                      send(f"Connected! Your TELEGRAM_CHAT_ID is {cid}. Add it as a GitHub Actions secret.", cid)
+                  return
+              if not CHAT or not TOKEN:
+                  raise RuntimeError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Actions secrets")
+              if MODE == "test":
+                  send("Telegram connection works. Run Scan for BSE and NSE dividend, buyback and bonus updates.")
+                  return
+          
+              now = dt.datetime.now(IST)
+              today = now.date()
+              manual_date = os.getenv("SCAN_DATE","").strip()
+              target = dt.date.fromisoformat(manual_date) if manual_date else today
+              state = state_load()
+              seen, warn, rollover = state["seen"], state["warn"], state["rollover"]
+              cutoff = (today - dt.timedelta(days=14)).isoformat()
+              state["seen"] = seen = {k:v for k,v in seen.items() if v >= cutoff}
+              state["warn"] = warn = {k:v for k,v in warn.items() if v >= cutoff}
+              wanted = [target]
+              # After midnight, rescan the previous day until successfully completed.
+              if not manual_date and rollover.get("day") != today.isoformat():
+                  wanted.append(today-dt.timedelta(days=1))
+              started = time.monotonic()
+              candidates_seen = 0
+              errors = []
+              deferred = False
+              for day in wanted:
+                  day_complete = True
+                  for source, fetch in (("BSE",bse),("NSE",nse)):
+                      if time.monotonic()-started > 650:
+                          deferred = True; day_complete = False; break
+                      try:
+                          rows = fetch(day)
+                          print(f"{source} {day}: {len(rows)} listings", flush=True)
+                      except Exception as e:
+                          errors.append(f"{source} {day}: listing failed ({safe_error(e)})")
+                          day_complete = False
+                          continue
+                      pending = [row for row in rows if row["key"] not in seen]
+                      print(f"{source} {day}: {len(pending)} new/unresolved",flush=True)
+                      partial_count = 0
+                      with ThreadPoolExecutor(max_workers=4) as pool:
+                          for start in range(0,len(pending),8):
+                              if time.monotonic()-started > 650:
+                                  deferred = True; day_complete = False; break
+                              batch = pending[start:start+8]
+                              to_send, completed = [], []
+                              for row,raw,err in pool.map(download,batch):
+                                  pages, problems = [], []
+                                  meta = clean(row["title"]+" "+row["headline"])
+                                  if err:
+                                      problems = [err]
+                                  else:
+                                      try:
+                                          pages, problems = extract(raw)
+                                      except Exception as e:
+                                          problems = [safe_error(e)]
+                                  matches = candidates([(0,meta)]+pages)
+                                  routine = [m for m in matches if m[0] == 0]
+                                  if routine:
+                                      print(f"Routine/historical-only candidate in {row['source']} {row['symbol']} (not alerted): {row['url']}",flush=True)
+                                  matches = [m for m in matches if m[0] > 0]
+                                  terminal = bool(err in ("No attachment link", "Non-PDF attachment", "Unsupported attachment URL"))
+                                  if problems:
+                                      partial_count += 1
+                                      if not terminal:
+                                          day_complete = False
+                                      errors.append(f'{source} {row["symbol"]}: {problems[0]} | {row["url"] or row["title"][:80]}')
+                                  if matches:
+                                      # Routine and unclear mentions are sent as REVIEW to prioritize recall.
+                                      key = "partial:"+row["key"]
+                                      if not problems or key not in warn:
+                                          to_send.append((label(row,matches,problems), row["key"], bool(problems) and not terminal))
+                                  elif not problems or terminal:
+                                      completed.append(row["key"])
+                              # Use digest messages below Telegram's limit. Mark only after notification succeeds.
+                              msg = "Corporate action candidates (verify source)\n\n"
+                              included = []
+                              def flush():
+                                  nonlocal msg, included, candidates_seen
+                                  if included:
+                                      send(msg)
+                                      for key, partial in included:
+                                          if partial:
+                                              warn["partial:"+key] = today.isoformat()
+                                          else:
+                                              seen[key] = today.isoformat()
+                                      candidates_seen += len(included)
+                                      save(state)
+                                  msg = "Corporate action candidates (verify source)\n\n"
+                                  included = []
+                              for entry,key,partial in to_send:
+                                  if len(msg)+len(entry)+5 > 3700:
+                                      flush()
+                                  msg += entry + "\n\n———\n\n"
+                                  included.append((key,partial))
+                              flush()
+                              for key in completed:
+                                  seen[key] = today.isoformat()
+                              save(state)
+                      print(f"Finished {source} {day}: {partial_count} unreadable/unsupported/partial",flush=True)
+                  if day == today-dt.timedelta(days=1) and day_complete and not manual_date:
+                      rollover["day"] = today.isoformat()
+                      save(state)
+              if errors:
+                  # One status notice per source/date error group per day; full details remain in run log.
+                  for err in errors:
+                      print("WARNING:",err,flush=True)
+                  key = "errors:"+today.isoformat()
+                  if key not in warn or MODE == "scan" and manual_date:
+                      send(f"Scanner coverage warning: {len(errors)} issue(s). Some filings may be missing or unreadable; they will be retried.\n\n"+"\n".join(errors[:5])[:2700])
+                      warn[key] = today.isoformat()
+              if deferred:
+                  print("Time limit reached: outstanding filings will be retried next run.",flush=True)
+              print(f"Candidate notifications: {candidates_seen}. Coverage problems: {len(errors)}. Pending due to time limit: {deferred}",flush=True)
+              if manual_date:
+                  send(f"Requested scan {target}: {candidates_seen} candidate(s) sent; {len(errors)} coverage issue(s); pending due to time limit: {deferred}.")
+              save(state)
+              if errors or deferred:
+                  raise SystemExit(2)
+          
+          if __name__ == "__main__":
+              run()
+          PYTHON_SCANNER
+      - name: Save duplicate-prevention checkpoint
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.mode == 'scan') }}
+        run: |
+          if [ -f .scanner-state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .scanner-state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update public filing scan checkpoint"
+              git push
+            fi
+          fi
