@@ -425,3 +425,4 @@ jobs:
               git push
             fi
           fi
+          meta = clean(row["title"]+" "+row["headline"])
